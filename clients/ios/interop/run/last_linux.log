@@ -1,0 +1,14 @@
+READY
+accepted wifi from 127.0.0.1:33074
+suite Aes256Gcm
+link requested by 53fea00d, code 594152
+linked 53fea00d
+lane 2 joined
+report role=Sending bytes=3500000 lanes=2
+  lane 1 WifiInfra carried=2806248 chunks=4
+  lane 2 UsbAccessory carried=3146263 chunks=3
+offered 2600000 bytes as "phone_big.bin"
+report role=Receiving bytes=2600000 lanes=2
+  lane 1 WifiInfra carried=1048604 chunks=1
+  lane 2 UsbAccessory carried=1551480 chunks=2
+DONE
