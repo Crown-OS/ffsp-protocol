@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,13 +14,14 @@ use crate::control::{
 use crate::crypto::has_aes_hardware;
 use crate::device::DeviceId;
 use crate::engine::command::{AdoptedLane, EngineCommand};
-use crate::engine::config::EngineConfig;
+use crate::engine::config::{EngineConfig, LinkPolicy};
 use crate::engine::error::EngineError;
 use crate::engine::event::{Diagnostic, EngineEvent, LaneProgress, TransferOutcome};
 use crate::engine::handshake::{self, FIRST_LANE};
 use crate::engine::inbound::{Inbound, InboundKind, InboundSink, LaneReader, SharedSink};
 use crate::engine::outbound::{LaneNotice, LaneWriter, Outbound};
-use crate::engine::peer::{InboundTransfer, LaneHandle, OutboundTransfer, PeerState};
+use crate::engine::peer::{InboundTransfer, LaneHandle, OutboundTransfer, PeerState, PendingLink};
+use crate::engine::receive_file;
 use crate::io::{ChunkBuffer, ChunkBufferPool, PositionalRead, reserve, supports_positional_write};
 use crate::link::{HandshakeOutcome, LinkRecord};
 use crate::medium::{LaneChannel, LaneProfile, Medium};
@@ -82,6 +84,8 @@ pub(crate) struct Runtime {
     ),
     /// Which peer and lane each outstanding read belongs to.
     last_sample_micros: u64,
+    /// Handshakes running right now, so a flood of silent connections cannot pile up.
+    handshakes: Arc<AtomicUsize>,
 }
 
 impl Runtime {
@@ -100,6 +104,7 @@ impl Runtime {
             ready: mpsc::unbounded_channel(),
             loaded: mpsc::unbounded_channel(),
             last_sample_micros: 0,
+            handshakes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -132,6 +137,25 @@ impl Runtime {
     // --- MARK: commands ---
 
     fn on_command(&mut self, command: EngineCommand) {
+        // A device that is not yet trusted can neither be sent files nor answered.
+        let target = match &command {
+            EngineCommand::Offer { peer, .. }
+            | EngineCommand::Accept { peer, .. }
+            | EngineCommand::InviteLane { peer, .. }
+            | EngineCommand::Mark { peer, .. } => Some(*peer),
+            _ => None,
+        };
+        if let Some(device) = target
+            && self
+                .peers
+                .get(&device)
+                .is_some_and(|peer| peer.pending_link.is_some())
+        {
+            self.emit(EngineEvent::Diagnostic(Diagnostic::EngineFailed {
+                reason: EngineError::LinkPending(device).to_string(),
+            }));
+            return;
+        }
         let outcome = match command {
             EngineCommand::AttachLane {
                 medium,
@@ -140,6 +164,7 @@ impl Runtime {
                 initiate,
                 adopt,
             } => self.attach_lane(medium, endpoint, channel, initiate, adopt),
+            EngineCommand::ConfirmLink { peer, accepted } => self.confirm_link(peer, accepted),
             EngineCommand::Offer { peer, path } => self.offer(peer, &path),
             EngineCommand::Accept { peer, transfer } => self.accept(peer, transfer),
             EngineCommand::Decline {
@@ -189,19 +214,43 @@ impl Runtime {
             return self.start_lane(adopted.peer, adopted.lane, medium, endpoint, *channel);
         }
 
+        let running = Arc::clone(&self.handshakes);
+        if running.fetch_add(1, Ordering::AcqRel) >= self.config.max_concurrent_handshakes {
+            running.fetch_sub(1, Ordering::AcqRel);
+            self.emit(EngineEvent::Diagnostic(Diagnostic::LaneFailed {
+                medium,
+                endpoint,
+                reason: "too many handshakes in progress".to_owned(),
+            }));
+            return Ok(());
+        }
         let identity = self.config.identity.clone();
         let ready = self.ready.0.clone();
+        let deadline = Duration::from_millis(self.config.handshake_timeout_millis.max(1));
         let mut channel = channel;
         tokio::spawn(async move {
-            let message = match handshake::perform(&mut channel, &identity, initiate, None).await {
-                Ok(outcome) => LaneReady::Handshaken {
+            // A peer that connects and then says nothing would otherwise hold this slot, and the
+            // platform's wait for a link, forever.
+            let result = tokio::time::timeout(
+                deadline,
+                handshake::perform(&mut channel, &identity, initiate, None),
+            )
+            .await;
+            running.fetch_sub(1, Ordering::AcqRel);
+            let message = match result {
+                Err(_) => LaneReady::Failed {
+                    medium,
+                    endpoint,
+                    reason: "the handshake timed out".to_owned(),
+                },
+                Ok(Ok(outcome)) => LaneReady::Handshaken {
                     channel,
                     outcome: Box::new(outcome),
                     medium,
                     endpoint,
                     initiate,
                 },
-                Err(error) => LaneReady::Failed {
+                Ok(Err(error)) => LaneReady::Failed {
                     medium,
                     endpoint,
                     reason: error.to_string(),
@@ -251,25 +300,62 @@ impl Runtime {
     ) -> Result<(), EngineError> {
         let device = outcome.peer;
         let remembered = self.config.links.load(&device)?;
+        if let Some(record) = remembered.as_ref()
+            && record.public_key != outcome.peer_public_key
+        {
+            return Err(crate::link::PairingError::WrongPeer.into());
+        }
         let capabilities = remembered
             .as_ref()
             .map(|record| record.capabilities)
             .unwrap_or(self.config.capabilities);
 
-        // A fresh pairing yields a link secret; keep the one already stored so the discovery
-        // beacons a peer is already listening for do not change under it.
-        if let Some(secret) = outcome.link_secret.clone()
-            && remembered.is_none()
-        {
-            let name = self.config.device_name.clone();
+        // A device already in the store proved it holds the stored key, so it is trusted as
+        // before. A new one is trusted only once a person compares the code, unless the platform
+        // has said it authenticates peers itself.
+        let mut pending = None;
+        if remembered.is_none() {
+            // The handshake carries nothing about the peer, so its name stays empty rather than
+            // borrowing this device's.
+            let secret = outcome
+                .link_secret
+                .clone()
+                .ok_or(crate::link::PairingError::Unfinished)?;
             let record = LinkRecord::new(
                 outcome.peer_public_key,
-                name,
+                String::new(),
                 self.config.device_class,
                 capabilities,
                 secret,
             );
-            self.config.links.store(&record)?;
+            match self.config.link_policy {
+                LinkPolicy::AcceptAll => self.config.links.store(&record)?,
+                LinkPolicy::Confirm => {
+                    let waiting = self
+                        .peers
+                        .values()
+                        .filter(|peer| peer.pending_link.is_some())
+                        .count();
+                    if waiting >= self.config.max_pending_links {
+                        drop(channel);
+                        self.emit(EngineEvent::Diagnostic(Diagnostic::LaneFailed {
+                            medium,
+                            endpoint,
+                            reason: "too many devices are waiting to be confirmed".to_owned(),
+                        }));
+                        return Ok(());
+                    }
+                    pending = Some(PendingLink {
+                        record,
+                        since_micros: self.now_micros(),
+                        held: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        if let Some(previous) = self.peers.remove(&device) {
+            Self::discard_peer(previous);
         }
 
         let mut session = Session::new(
@@ -279,7 +365,9 @@ impl Runtime {
             self.config.capabilities,
             capabilities,
         );
-        session.signal(SessionSignal::Linked)?;
+        if pending.is_none() {
+            session.signal(SessionSignal::Linked)?;
+        }
         if initiate {
             let lane = session.register_lane(LaneProfile::of(medium))?;
             debug_assert_eq!(lane, FIRST_LANE);
@@ -292,6 +380,7 @@ impl Runtime {
         setup.begin("session", self.now_micros());
         setup.end("session", self.now_micros());
 
+        let waiting = pending.is_some();
         self.peers.insert(
             device,
             PeerState {
@@ -304,6 +393,7 @@ impl Runtime {
                 setup,
                 timeline: Timeline::default(),
                 allocates_lanes: initiate,
+                pending_link: pending,
             },
         );
 
@@ -312,11 +402,71 @@ impl Runtime {
             suite,
             aes_hardware: has_aes_hardware(),
         }));
+        // The lane starts either way, so keepalives flow and the peer's early frames are held
+        // rather than lost while a person reads the code.
+        self.start_lane(device, FIRST_LANE, medium, endpoint, channel)?;
+        if waiting {
+            self.emit(EngineEvent::LinkRequested {
+                device,
+                code: outcome.verification_code,
+            });
+        } else {
+            self.emit(EngineEvent::LinkSettled {
+                device,
+                accepted: true,
+            });
+        }
+        Ok(())
+    }
+
+    /// The person's answer for a device waiting on its code.
+    fn confirm_link(&mut self, device: DeviceId, accepted: bool) -> Result<(), EngineError> {
+        let peer = self
+            .peers
+            .get_mut(&device)
+            .ok_or(EngineError::UnknownPeer(device))?;
+        let Some(pending) = peer.pending_link.take() else {
+            // Already trusted; nothing to answer.
+            return Ok(());
+        };
+        if !accepted {
+            if let Some(peer) = self.peers.remove(&device) {
+                Self::discard_peer(peer);
+            }
+            self.emit(EngineEvent::LinkSettled {
+                device,
+                accepted: false,
+            });
+            return Ok(());
+        }
+        if let Err(error) = self.config.links.store(&pending.record) {
+            if let Some(peer) = self.peers.remove(&device) {
+                Self::discard_peer(peer);
+            }
+            return Err(error.into());
+        }
+        peer.session.signal(SessionSignal::Linked)?;
+        let _ = peer.session.signal(SessionSignal::LaneAvailable);
         self.emit(EngineEvent::LinkSettled {
             device,
             accepted: true,
         });
-        self.start_lane(device, FIRST_LANE, medium, endpoint, channel)
+        for (lane, kind) in pending.held {
+            self.on_inbound(Inbound { device, lane, kind });
+        }
+        Ok(())
+    }
+
+    /// Closes every lane of a peer and removes any part file it left.
+    fn discard_peer(peer: PeerState) {
+        for handle in peer.lanes.values() {
+            handle.send_priority(Outbound::Close);
+        }
+        if let Some(inbound) = peer.inbound
+            && let Some(part) = inbound.part_path
+        {
+            receive_file::discard(&part);
+        }
     }
 
     /// Splits a lane between its two tasks and starts them.
@@ -374,6 +524,7 @@ impl Runtime {
                 pending_ping: None,
                 next_nonce: 1,
                 last_ping_micros: 0,
+                last_echo_micros: None,
             },
         );
         if let Some(transfer) = peer.outbound.as_mut() {
@@ -489,17 +640,44 @@ impl Runtime {
             .ok_or(EngineError::UnknownPeer(device))?;
         let inbound = peer
             .inbound
-            .as_ref()
+            .as_mut()
             .filter(|inbound| inbound.id == transfer)
             .ok_or(EngineError::NoTransfer(device))?;
-        let _ = inbound;
+        if inbound.accepted {
+            return Ok(());
+        }
+        // Only now does anything touch the disk: a fresh hidden part file that cannot follow a
+        // symlink or replace an existing file, sized once the person has agreed.
+        let (file, part) = receive_file::create_part(
+            &self.config.destination,
+            &inbound.safe_name,
+            transfer.as_u32(),
+        )?;
+        if let Err(error) = reserve(&file, inbound.layout.total_len()) {
+            receive_file::discard(&part);
+            return Err(error.into());
+        }
+        if !supports_positional_write(&file) {
+            let _ = self.events.send(EngineEvent::Diagnostic(
+                Diagnostic::PositionalWritesUnavailable {
+                    entry: inbound.safe_name.clone(),
+                },
+            ));
+        }
+        inbound.destination = Some(Arc::new(file));
+        inbound.part_path = Some(part);
+        inbound.accepted = true;
         Self::send_control(
             peer,
             &ControlMessage::TransferAccept {
                 transfer,
                 resume: None,
             },
-        )
+        )?;
+        let now = self.config.clock.now_micros();
+        // A single-chunk payload carries no tree, so the sender may start straight away.
+        Self::finish_tree_if_complete(peer, now)?;
+        self.finish_empty_inbound(device)
     }
 
     fn end_transfer(
@@ -519,9 +697,8 @@ impl Runtime {
             ControlMessage::TransferDecline { transfer, reason }
         };
         Self::send_control(peer, &message)?;
-        peer.inbound = None;
+        Self::drop_inbound(peer);
         peer.outbound = None;
-        *sink_slot(&peer.sink) = None;
         self.emit(EngineEvent::TransferFinished {
             device,
             outcome: if started {
@@ -611,6 +788,87 @@ fn build_tree(
     Ok((values, root))
 }
 
+impl Runtime {
+    /// Forgets the transfer being received and removes its unfinished part file.
+    fn drop_inbound(peer: &mut PeerState) {
+        if let Some(inbound) = peer.inbound.take()
+            && let Some(part) = inbound.part_path
+        {
+            receive_file::discard(&part);
+        }
+        *sink_slot(&peer.sink) = None;
+    }
+
+    /// Gives a fully verified part file its final name and reports the transfer finished.
+    fn complete_inbound(
+        peer: &mut PeerState,
+        device: DeviceId,
+        config: &EngineConfig,
+        starvations: u64,
+        events: &mpsc::UnboundedSender<EngineEvent>,
+    ) {
+        let report = Self::build_report(
+            peer,
+            TransferRole::Receiving,
+            config.clock.now_micros(),
+            config,
+            starvations,
+        );
+        *sink_slot(&peer.sink) = None;
+        let installed = peer.inbound.take().and_then(|inbound| {
+            let part = inbound.part_path?;
+            Some(
+                receive_file::install(&part, &config.destination, &inbound.safe_name)
+                    .inspect_err(|_| receive_file::discard(&part)),
+            )
+        });
+        let _ = peer.session.signal(SessionSignal::TransferFinished);
+        if let Some(Err(error)) = installed {
+            let _ = events.send(EngineEvent::Diagnostic(Diagnostic::EngineFailed {
+                reason: format!("the received file could not be named: {error}"),
+            }));
+            let _ = events.send(EngineEvent::TransferFinished {
+                device,
+                outcome: TransferOutcome::Cancelled,
+            });
+            return;
+        }
+        let _ = events.send(EngineEvent::TransferFinished {
+            device,
+            outcome: TransferOutcome::Completed,
+        });
+        let _ = events.send(EngineEvent::TransferReport {
+            device,
+            report: Box::new(report),
+        });
+    }
+
+    /// An empty file has no chunks, so nothing would ever arrive to finish it.
+    fn finish_empty_inbound(&mut self, device: DeviceId) -> Result<(), EngineError> {
+        let events = self.events.clone();
+        let starvations = self.pool.starvations();
+        let Some(peer) = self.peers.get_mut(&device) else {
+            return Ok(());
+        };
+        let Some(inbound) = peer.inbound.as_ref() else {
+            return Ok(());
+        };
+        if !inbound.ready || inbound.layout.count() != 0 {
+            return Ok(());
+        }
+        if inbound.root != blake3::hash(&[]) {
+            Self::drop_inbound(peer);
+            let _ = events.send(EngineEvent::TransferFinished {
+                device,
+                outcome: TransferOutcome::Cancelled,
+            });
+            return Err(crate::transfer::TransferError::RootMismatch.into());
+        }
+        Self::complete_inbound(peer, device, &self.config, starvations, &events);
+        Ok(())
+    }
+}
+
 fn sink_slot(sink: &SharedSink) -> std::sync::MutexGuard<'_, Option<Arc<InboundSink>>> {
     match sink.lock() {
         Ok(guard) => guard,
@@ -623,6 +881,24 @@ impl Runtime {
 
     fn on_inbound(&mut self, event: Inbound) {
         let Inbound { device, lane, kind } = event;
+        // Until a person confirms a new device, only keepalives and lane closures are acted on.
+        // Its control frames are held for replay; chunks and acks belong to nothing yet.
+        if let Some(pending) = self
+            .peers
+            .get_mut(&device)
+            .and_then(|peer| peer.pending_link.as_mut())
+        {
+            match kind {
+                InboundKind::KeepAlive { .. } | InboundKind::Closed { .. } => {}
+                InboundKind::Control(_) | InboundKind::Platform(_) => {
+                    if pending.held.len() < PendingLink::MAX_HELD {
+                        pending.held.push((lane, kind));
+                    }
+                    return;
+                }
+                InboundKind::Chunk { .. } | InboundKind::Ack(_) | InboundKind::Report => return,
+            }
+        }
         let result = match kind {
             InboundKind::Chunk {
                 transfer,
@@ -701,24 +977,7 @@ impl Runtime {
             });
         }
         if inbound.bitmap.is_complete() {
-            let report = Self::build_report(
-                peer,
-                TransferRole::Receiving,
-                self.config.clock.now_micros(),
-                &self.config,
-                self.pool.starvations(),
-            );
-            peer.inbound = None;
-            *sink_slot(&peer.sink) = None;
-            let _ = peer.session.signal(SessionSignal::TransferFinished);
-            let _ = events.send(EngineEvent::TransferFinished {
-                device,
-                outcome: TransferOutcome::Completed,
-            });
-            let _ = events.send(EngineEvent::TransferReport {
-                device,
-                report: Box::new(report),
-            });
+            Self::complete_inbound(peer, device, &self.config, self.pool.starvations(), &events);
         }
         Ok(())
     }
@@ -741,11 +1000,25 @@ impl Runtime {
                 {
                     outbound.ready = true;
                     peer.setup.end("chunk map", self.config.clock.now_micros());
+                    // An empty file has nothing to acknowledge, so it is done the moment the
+                    // receiver is ready for it.
+                    if outbound.scheduler.is_complete() {
+                        self.finish_outbound(device);
+                    }
                 }
                 Ok(())
             }
             ControlMessage::ChunkMap(page) => self.on_chunk_map(device, &page),
             ControlMessage::LaneInvite(invite) => {
+                // Only the end that allocates lane identifiers may invite; the other end's
+                // invitation would name a lane and endpoint nobody reserved.
+                if self
+                    .peers
+                    .get(&device)
+                    .is_none_or(|peer| peer.allocates_lanes)
+                {
+                    return Ok(());
+                }
                 self.emit(EngineEvent::LaneInvited {
                     device,
                     lane: invite.lane,
@@ -765,8 +1038,7 @@ impl Runtime {
                 let events = self.events.clone();
                 if let Some(peer) = self.peers.get_mut(&device) {
                     peer.outbound = None;
-                    peer.inbound = None;
-                    *sink_slot(&peer.sink) = None;
+                    Self::drop_inbound(peer);
                 }
                 let _ = events.send(EngineEvent::TransferFinished {
                     device,
@@ -784,35 +1056,28 @@ impl Runtime {
         manifest: Manifest,
     ) -> Result<(), EngineError> {
         let now = self.config.clock.now_micros();
-        let entry = manifest
-            .entries()
-            .first()
-            .ok_or(EngineError::NoTransfer(device))?;
-        let layout = entry.layout()?;
-        let path = self.config.destination.join(entry.name());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = File::options()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        reserve(&file, entry.len())?;
-        if !supports_positional_write(&file) {
-            self.emit(EngineEvent::Diagnostic(
-                Diagnostic::PositionalWritesUnavailable {
-                    entry: entry.name().to_owned(),
-                },
-            ));
-        }
-
+        let max_receive = self.config.max_receive_bytes;
         let events = self.events.clone();
         let peer = self
             .peers
             .get_mut(&device)
             .ok_or(EngineError::UnknownPeer(device))?;
+        let decline = |peer: &PeerState, reason| {
+            Self::send_control(peer, &ControlMessage::TransferDecline { transfer, reason })
+        };
+        let Some(entry) = manifest.entries().first() else {
+            return decline(peer, EndReason::Unsupported);
+        };
+        // One transfer at a time each way; a second offer does not replace the first.
+        if peer.inbound.is_some() {
+            return decline(peer, EndReason::Busy);
+        }
+        if entry.len() > max_receive {
+            return decline(peer, EndReason::NotEnoughSpace);
+        }
+        let layout = entry.layout()?;
+
+        // Nothing touches the disk here. The file is created only when this end accepts.
         peer.inbound = Some(InboundTransfer {
             id: transfer,
             layout,
@@ -821,8 +1086,11 @@ impl Runtime {
             root: *entry.root(),
             chaining_values: Vec::new(),
             pages: std::collections::BTreeSet::new(),
-            destination: Arc::new(file),
+            destination: None,
+            part_path: None,
+            safe_name: receive_file::safe_file_name(entry.name()),
             started_micros: now,
+            accepted: false,
             ready: false,
         });
         peer.setup.begin("chunk map", now);
@@ -831,8 +1099,7 @@ impl Runtime {
             transfer,
             manifest,
         });
-        // A single-chunk payload carries no tree, so there is nothing to wait for.
-        Self::finish_tree_if_complete(peer, now)
+        Ok(())
     }
 
     /// The peer agreed. Send it the verification tree before any chunk.
@@ -861,10 +1128,16 @@ impl Runtime {
             .peers
             .get_mut(&device)
             .ok_or(EngineError::UnknownPeer(device))?;
-        let Some(inbound) = peer.inbound.as_mut().filter(|it| it.id == page.transfer) else {
+        let Some(inbound) = peer
+            .inbound
+            .as_mut()
+            .filter(|it| it.id == page.transfer && it.accepted)
+        else {
             return Ok(());
         };
-        inbound.absorb_page(page.first.as_u32(), &page.chaining_values);
+        if !inbound.absorb_page(page.first.as_u32(), &page.chaining_values) {
+            return Ok(());
+        }
         Self::finish_tree_if_complete(peer, now)
     }
 
@@ -876,9 +1149,12 @@ impl Runtime {
         let Some(inbound) = peer.inbound.as_mut() else {
             return Ok(());
         };
-        if inbound.ready || !inbound.tree_is_complete() {
+        if inbound.ready || !inbound.accepted || !inbound.tree_is_complete() {
             return Ok(());
         }
+        let Some(destination) = inbound.destination.clone() else {
+            return Ok(());
+        };
         let verifier = ChunkVerifier::new(
             inbound.root,
             inbound.layout,
@@ -889,7 +1165,7 @@ impl Runtime {
         *sink_slot(&peer.sink) = Some(Arc::new(InboundSink {
             transfer,
             verifier: Arc::new(verifier),
-            destination: Arc::clone(&inbound.destination),
+            destination,
             started_micros: now,
         }));
         peer.setup.end("chunk map", now);
@@ -899,7 +1175,6 @@ impl Runtime {
 
     fn on_ack(&mut self, device: DeviceId, ack: &ChunkAck) -> Result<(), EngineError> {
         let now = self.config.clock.now_millis();
-        let events = self.events.clone();
         let Some(peer) = self.peers.get_mut(&device) else {
             return Ok(());
         };
@@ -912,25 +1187,33 @@ impl Runtime {
                 .on_delivered(delivery.index, delivery.lane, now);
         }
         if outbound.scheduler.is_complete() {
-            let report = Self::build_report(
-                peer,
-                TransferRole::Sending,
-                self.config.clock.now_micros(),
-                &self.config,
-                self.pool.starvations(),
-            );
-            peer.outbound = None;
-            let _ = peer.session.signal(SessionSignal::TransferFinished);
-            let _ = events.send(EngineEvent::TransferFinished {
-                device,
-                outcome: TransferOutcome::Completed,
-            });
-            let _ = events.send(EngineEvent::TransferReport {
-                device,
-                report: Box::new(report),
-            });
+            self.finish_outbound(device);
         }
         Ok(())
+    }
+
+    /// Reports a transfer this end sent as finished.
+    fn finish_outbound(&mut self, device: DeviceId) {
+        let Some(peer) = self.peers.get_mut(&device) else {
+            return;
+        };
+        let report = Self::build_report(
+            peer,
+            TransferRole::Sending,
+            self.config.clock.now_micros(),
+            &self.config,
+            self.pool.starvations(),
+        );
+        peer.outbound = None;
+        let _ = peer.session.signal(SessionSignal::TransferFinished);
+        let _ = self.events.send(EngineEvent::TransferFinished {
+            device,
+            outcome: TransferOutcome::Completed,
+        });
+        let _ = self.events.send(EngineEvent::TransferReport {
+            device,
+            report: Box::new(report),
+        });
     }
 
     fn on_keepalive(
@@ -947,6 +1230,20 @@ impl Runtime {
             return Ok(());
         };
         if !keepalive.is_echo {
+            // A real peer pings about once per keepalive interval. Answering faster than a
+            // quarter of that only feeds a peer that sends pings and never reads the replies.
+            let gap = self
+                .config
+                .keepalive_interval_millis
+                .saturating_mul(250)
+                .max(50_000);
+            if handle
+                .last_echo_micros
+                .is_some_and(|last| at_micros.saturating_sub(last) < gap)
+            {
+                return Ok(());
+            }
+            handle.last_echo_micros = Some(at_micros);
             handle.send_priority(Outbound::Frame {
                 kind: FrameKind::KeepAlive,
                 body: keepalive.echo().to_bytes().to_vec(),
@@ -989,7 +1286,17 @@ impl Runtime {
         if peer.lanes.is_empty() {
             let _ = peer.session.signal(SessionSignal::AllLanesLost);
         }
+        let abandoned_link = peer.lanes.is_empty() && peer.pending_link.is_some();
         let _ = events.send(EngineEvent::LaneClosed { device, lane });
+        if abandoned_link {
+            if let Some(peer) = self.peers.remove(&device) {
+                Self::discard_peer(peer);
+            }
+            let _ = events.send(EngineEvent::LinkSettled {
+                device,
+                accepted: false,
+            });
+        }
         if let Some(reason) = reason {
             let _ = events.send(EngineEvent::Diagnostic(Diagnostic::LaneFailed {
                 medium: Medium::Loopback,
@@ -1123,6 +1430,23 @@ impl Runtime {
 
     fn on_tick(&mut self) {
         let now_micros = self.config.clock.now_micros();
+        let confirm_window = self
+            .config
+            .link_confirm_timeout_millis
+            .saturating_mul(1_000);
+        let expired: Vec<DeviceId> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| {
+                peer.pending_link.as_ref().is_some_and(|pending| {
+                    now_micros.saturating_sub(pending.since_micros) >= confirm_window
+                })
+            })
+            .map(|(device, _)| *device)
+            .collect();
+        for device in expired {
+            let _ = self.confirm_link(device, false);
+        }
         let keepalive_gap = self.config.keepalive_interval_millis.saturating_mul(1_000);
         let events = self.events.clone();
 

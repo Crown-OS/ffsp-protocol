@@ -15,6 +15,9 @@ pub enum EngineError {
     #[error("no session with {0}")]
     UnknownPeer(DeviceId),
 
+    #[error("{0} is waiting for its verification code to be confirmed")]
+    LinkPending(DeviceId),
+
     #[error("no transfer is in progress with {0}")]
     NoTransfer(DeviceId),
 

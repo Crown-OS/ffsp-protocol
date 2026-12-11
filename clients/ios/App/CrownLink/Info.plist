@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Merge these keys into the app target's Info. -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>CrownLink connects to your computer over Wi-Fi and USB to send and receive files.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_crowncrate._tcp</string>
+    </array>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>CrownLink listens for the Bluetooth beacon of computers you have paired with.</string>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+</dict>
+</plist>

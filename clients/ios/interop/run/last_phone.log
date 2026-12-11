@@ -1,0 +1,11 @@
+phone: handshake done, code 594152, peer a61d23f4
+phone: link confirmed, replaying 1 held control messages
+phone: adopted lane 2 medium 4 -> 127.0.0.1:7424
+phone: offered linux_big.bin 3500000
+phone: received linux_big.bin 3500000 bytes, chunks per lane {1: 4, 2: 3} lanes up [1, 2]
+phone: chunk 0 -> lane 1  {1: (400000, 4000), 2: (280000, 500)}
+phone: chunk 1 -> lane 2  {1: (400000, 4000), 2: (280000, 500)}
+phone: chunk 2 -> lane 2  {1: (1048576, 4000), 2: (1048576, 500)}
+phone: lane 2 closed
+phone: lane 1 closed
+phone: sent 2600000 bytes; assignments per lane {1: 1, 2: 2} duplicates 0

@@ -55,7 +55,12 @@ impl ChunkMapPage {
         let transfer = TransferId::new(reader.u32().ok_or(truncated(reader))?);
         let first = ChunkIndex::new(reader.u32().ok_or(truncated(reader))?);
         let count = reader.u32().ok_or(truncated(reader))?;
-        let mut chaining_values = Vec::with_capacity(count as usize);
+        // A page is at most CHUNK_MAP_PAGE_LEN values, and never more than the frame holds.
+        if count > CHUNK_MAP_PAGE_LEN {
+            return Err(ControlError::FieldTooLong);
+        }
+        let fits = reader.remaining() / 32;
+        let mut chaining_values = Vec::with_capacity((count as usize).min(fits));
         for _ in 0..count {
             chaining_values.push(reader.array::<32>().ok_or(truncated(reader))?);
         }
