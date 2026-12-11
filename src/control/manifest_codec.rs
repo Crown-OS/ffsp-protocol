@@ -21,7 +21,13 @@ pub fn encode_manifest(manifest: &Manifest, out: &mut Vec<u8>) -> Result<(), Con
 
 pub(crate) fn read_manifest(reader: &mut ByteReader<'_>) -> Result<Manifest, ControlError> {
     let count = reader.u32().ok_or(truncated(reader))?;
-    let mut entries = Vec::with_capacity(count as usize);
+    // The count is the peer's word. Capacity is bounded by what the frame can actually hold, so
+    // a nine-byte frame claiming four billion entries cannot ask for a quarter terabyte.
+    if count > MAX_MANIFEST_ENTRIES {
+        return Err(ControlError::FieldTooLong);
+    }
+    let fits = reader.remaining() / MIN_ENTRY_LEN;
+    let mut entries = Vec::with_capacity((count as usize).min(fits));
     for _ in 0..count {
         let name = reader.string().ok_or(truncated(reader))?;
         let len = reader.u64().ok_or(truncated(reader))?;
@@ -30,6 +36,12 @@ pub(crate) fn read_manifest(reader: &mut ByteReader<'_>) -> Result<Manifest, Con
     }
     Ok(Manifest::new(entries))
 }
+
+/// The most entries a manifest may name. The engine moves one file per transfer.
+pub const MAX_MANIFEST_ENTRIES: u32 = 1024;
+
+/// The smallest an encoded entry can be: an empty name's length prefix, a length and a root.
+const MIN_ENTRY_LEN: usize = 2 + 8 + 32;
 
 pub(crate) const fn truncated(reader: &ByteReader<'_>) -> ControlError {
     ControlError::Truncated {

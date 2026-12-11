@@ -25,6 +25,13 @@ pub enum EngineCommand {
         /// Set for a lane joining an established session at an identifier the peer chose.
         adopt: Option<AdoptedLane>,
     },
+    /// Answers [`EngineEvent::LinkRequested`](super::EngineEvent::LinkRequested): a person
+    /// compared the code on both screens (or the platform pinned the expected device) and said
+    /// whether to trust it. Only an accepted link is stored or carries files.
+    ConfirmLink {
+        peer: DeviceId,
+        accepted: bool,
+    },
     /// Offers a file. One file per transfer: the scheduler stripes one payload.
     Offer {
         peer: DeviceId,

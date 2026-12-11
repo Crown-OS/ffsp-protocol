@@ -268,3 +268,23 @@ fn a_link_record_derives_its_device_id_from_the_key_it_stores() {
     assert_eq!(record.device, identity.device_id());
     assert_eq!(format!("{:?}", record.secret), "LinkSecret(redacted)");
 }
+
+#[test]
+fn a_handshake_message_carrying_a_payload_is_rejected() {
+    // Every message of this protocol is empty. A relay that could add bytes would vary them to
+    // grind both screens onto the same verification code.
+    let initiator_identity = generate_identity().unwrap();
+    let responder_identity = generate_identity().unwrap();
+    let mut initiator = snow::Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+        .local_private_key(initiator_identity.secret_key())
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut responder = Handshake::pair_responder(&responder_identity).unwrap();
+    let mut message = [0u8; Handshake::MAX_MESSAGE_LEN];
+    let len = initiator.write_message(b"grind me", &mut message).unwrap();
+    assert!(matches!(
+        responder.read_message(&message[..len]),
+        Err(PairingError::Rejected)
+    ));
+}
