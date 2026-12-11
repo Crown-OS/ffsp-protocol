@@ -207,3 +207,16 @@ fn a_keepalive_distinguishes_the_reply_from_the_question() {
         ping.nonce
     );
 }
+
+#[test]
+fn a_count_larger_than_the_frame_is_refused_without_allocating_for_it() {
+    // Nine bytes that claim four billion manifest entries, and thirteen that claim four billion
+    // chaining values. Either used to abort the whole process on the allocation.
+    let offer = [1u8, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+    assert!(ControlMessage::parse(&offer).is_err());
+    let map = [5u8, 1, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+    assert!(ControlMessage::parse(&map).is_err());
+    // A count inside the caps that the frame cannot back is a truncation, not an allocation.
+    let short_map = [5u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    assert!(ControlMessage::parse(&short_map).is_err());
+}

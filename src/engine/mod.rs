@@ -14,11 +14,12 @@ mod handshake;
 mod inbound;
 mod outbound;
 mod peer;
+mod receive_file;
 mod runtime;
 mod tuning;
 
 pub use command::{AdoptedLane, EngineCommand};
-pub use config::EngineConfig;
+pub use config::{EngineConfig, LinkPolicy};
 pub use error::EngineError;
 pub use event::{Diagnostic, EngineEvent, LaneProgress, TransferOutcome};
 pub use handle::{Engine, EngineEvents};

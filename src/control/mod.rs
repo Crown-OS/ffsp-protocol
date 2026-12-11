@@ -23,7 +23,7 @@ pub use error::ControlError;
 pub use invite::LaneInvite;
 pub use keepalive::KeepAlive;
 pub use lane_report::LaneReport;
-pub use manifest_codec::encode_manifest;
+pub use manifest_codec::{MAX_MANIFEST_ENTRIES, encode_manifest};
 pub use message::ControlMessage;
 pub use opcode::ControlOpcode;
 pub use reason::EndReason;

@@ -28,6 +28,9 @@ pub(crate) struct LaneHandle {
     pub(crate) pending_ping: Option<(u64, u64)>,
     pub(crate) next_nonce: u64,
     pub(crate) last_ping_micros: u64,
+    /// When this lane last answered a peer's ping, so a peer that floods pings and never reads
+    /// cannot grow the reply queue without limit.
+    pub(crate) last_echo_micros: Option<u64>,
 }
 
 impl LaneHandle {
@@ -71,8 +74,16 @@ pub(crate) struct InboundTransfer {
     /// The first index of each page that has landed, so completeness is counted rather than
     /// inferred from the values themselves.
     pub(crate) pages: std::collections::BTreeSet<u32>,
-    pub(crate) destination: Arc<File>,
+    /// The part file chunks are written into. Absent until this end accepts: an offer alone
+    /// touches nothing on disk.
+    pub(crate) destination: Option<Arc<File>>,
+    /// Where that part file is, so it can be named on completion or removed on failure.
+    pub(crate) part_path: Option<std::path::PathBuf>,
+    /// The plain name the file will take once it verifies.
+    pub(crate) safe_name: String,
     pub(crate) started_micros: u64,
+    /// This end said yes. Chunk maps and chunks are ignored until then.
+    pub(crate) accepted: bool,
     /// The verification tree is complete and chunks are being written.
     pub(crate) ready: bool,
 }
@@ -91,7 +102,21 @@ impl InboundTransfer {
         self.pages.len() == expected
     }
 
-    pub(crate) fn absorb_page(&mut self, first: u32, values: &[ChainingValue]) {
+    /// Takes one page of the verification tree, if it is the shape the layout calls for.
+    ///
+    /// A page must start on a page boundary, stay inside the payload and carry exactly the
+    /// values that range needs; anything else from the peer is ignored rather than trusted to
+    /// size an allocation.
+    pub(crate) fn absorb_page(&mut self, first: u32, values: &[ChainingValue]) -> bool {
+        let page = crate::control::CHUNK_MAP_PAGE_LEN;
+        let count = self.layout.count();
+        if self.layout.is_single_subtree() || !first.is_multiple_of(page) || first >= count {
+            return false;
+        }
+        let expected = (count - first).min(page) as usize;
+        if values.len() != expected {
+            return false;
+        }
         self.pages.insert(first);
         let needed = self.layout.count() as usize;
         if self.chaining_values.len() != needed {
@@ -103,6 +128,7 @@ impl InboundTransfer {
             };
             *slot = *value;
         }
+        true
     }
 }
 
@@ -120,6 +146,23 @@ pub(crate) struct PeerState {
     pub(crate) timeline: Timeline,
     /// Whether this end allocates lane identifiers.
     pub(crate) allocates_lanes: bool,
+    /// Set while a new device waits for a person to confirm its code.
+    pub(crate) pending_link: Option<PendingLink>,
+}
+
+/// A device that finished a first handshake and is not yet trusted.
+#[derive(Debug)]
+pub(crate) struct PendingLink {
+    /// What to store if the link is accepted. Nothing is written before then.
+    pub(crate) record: crate::link::LinkRecord,
+    pub(crate) since_micros: u64,
+    /// Control frames that arrived before the answer, replayed in order if it is yes.
+    pub(crate) held: Vec<(LaneId, crate::engine::inbound::InboundKind)>,
+}
+
+impl PendingLink {
+    /// How many early control frames are held for replay; the rest are dropped.
+    pub(crate) const MAX_HELD: usize = 16;
 }
 
 impl PeerState {

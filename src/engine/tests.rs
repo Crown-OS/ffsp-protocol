@@ -205,9 +205,18 @@ fn join(rig: &Rig, medium: Medium, label: &str, adopt: Option<(DeviceId, DeviceI
         .unwrap();
 }
 
-async fn wait_for_link(events: &mut EngineEvents) -> DeviceId {
+/// Waits for the link, answering yes when the engine asks a person to compare the code.
+async fn wait_for_link(engine: &Engine, events: &mut EngineEvents) -> DeviceId {
     loop {
         match events.next().await.expect("engine stopped") {
+            EngineEvent::LinkRequested { device, .. } => {
+                engine
+                    .send(EngineCommand::ConfirmLink {
+                        peer: device,
+                        accepted: true,
+                    })
+                    .unwrap();
+            }
             EngineEvent::LinkSettled { device, accepted } => {
                 assert!(accepted);
                 return device;
@@ -245,8 +254,8 @@ async fn two_engines_pair_over_a_single_lane() {
     let payload = payload_of(4096);
     let mut rig = rig(&payload);
     join(&rig, Medium::WifiInfra, "0", None);
-    let peer_of_sender = wait_for_link(&mut rig.sender_events).await;
-    let peer_of_receiver = wait_for_link(&mut rig.receiver_events).await;
+    let peer_of_sender = wait_for_link(&rig.sender, &mut rig.sender_events).await;
+    let peer_of_receiver = wait_for_link(&rig.receiver, &mut rig.receiver_events).await;
     assert_ne!(peer_of_sender, peer_of_receiver);
 }
 
@@ -262,8 +271,8 @@ async fn transfer_over_reporting(
 ) -> crate::metrics::TransferReport {
     let mut rig = rig(&payload);
     join(&rig, MEDIUMS[0], "0", None);
-    let receiver_peer = wait_for_link(&mut rig.sender_events).await;
-    let sender_peer = wait_for_link(&mut rig.receiver_events).await;
+    let receiver_peer = wait_for_link(&rig.sender, &mut rig.sender_events).await;
+    let sender_peer = wait_for_link(&rig.receiver, &mut rig.receiver_events).await;
 
     // Later mediums join the session the first one established, at identifiers the initiator
     // chooses. Both ends numbering independently is what breaks when the hardware comes up in a
@@ -404,8 +413,8 @@ async fn a_single_bluetooth_lane_carries_a_whole_payload() {
     let payload = payload_of(8 * CHUNK_LEN as usize);
     let mut rig = rig(&payload);
     join(&rig, Medium::BluetoothClassic, "0", None);
-    let receiver_peer = wait_for_link(&mut rig.sender_events).await;
-    wait_for_link(&mut rig.receiver_events).await;
+    let receiver_peer = wait_for_link(&rig.sender, &mut rig.sender_events).await;
+    wait_for_link(&rig.receiver, &mut rig.receiver_events).await;
 
     rig.sender
         .send(EngineCommand::Offer {
@@ -443,4 +452,10 @@ async fn a_single_bluetooth_lane_carries_a_whole_payload() {
 
     let landed = std::fs::read(rig.destination.join("payload.bin")).unwrap();
     assert_eq!(landed, payload);
+}
+
+/// An empty file has no chunks, so neither end ever saw the event that finished a transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_file_finishes_on_both_ends() {
+    transfer_over(1, Vec::new()).await;
 }

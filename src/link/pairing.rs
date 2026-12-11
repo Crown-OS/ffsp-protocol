@@ -29,6 +29,8 @@ pub struct HandshakeOutcome {
     /// makes overwriting the stored secret impossible rather than merely inadvisable.
     pub link_secret: Option<LinkSecret>,
     pub direction: Direction,
+    /// The code a person compares on both screens before a first link is trusted.
+    pub verification_code: VerificationCode,
 }
 
 /// Drives a Noise handshake to completion.
@@ -136,9 +138,15 @@ impl Handshake {
 
     pub fn read_message(&mut self, message: &[u8]) -> Result<(), PairingError> {
         let mut payload = [0u8; Self::MAX_MESSAGE_LEN];
-        self.state
+        let len = self
+            .state
             .read_message(message, &mut payload)
             .map_err(|_| PairingError::Rejected)?;
+        // Every message of this protocol carries an empty payload. Refusing anything else takes
+        // away the free bytes a relay would vary to grind both screens onto the same code.
+        if len != 0 {
+            return Err(PairingError::Rejected);
+        }
         Ok(())
     }
 
@@ -176,6 +184,7 @@ impl Handshake {
             return Err(PairingError::Unfinished);
         }
         let peer_public_key = self.peer_public_key().ok_or(PairingError::Unfinished)?;
+        let verification_code = self.verification_code();
         let transcript = self.state.get_handshake_hash().to_vec();
         let (first, second) = self.state.dangerously_get_raw_split();
 
@@ -197,6 +206,7 @@ impl Handshake {
             session_secret: SessionSecret::from_bytes(*session.finalize().as_bytes()),
             link_secret,
             direction: self.direction,
+            verification_code,
         })
     }
 }
