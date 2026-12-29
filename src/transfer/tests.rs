@@ -319,6 +319,23 @@ fn a_bitmap_round_trips_through_bytes() {
 }
 
 #[test]
+fn a_bitmap_ignores_unused_bits_when_restoring_completion() -> Result<(), TransferError> {
+    for count in 0..=193_u32 {
+        let mut bytes = vec![0xff; count.div_ceil(64) as usize * size_of::<u64>()];
+        if let Some(first) = bytes.first_mut() {
+            *first = 0xfe;
+        }
+        let mut bitmap = ChunkBitmap::from_bytes(&bytes, count)?;
+        assert_eq!(bitmap.to_bytes(), bytes);
+        assert_eq!(bitmap.completed(), count.saturating_sub(1));
+        assert_eq!(bitmap.insert(ChunkIndex::ZERO), count > 0);
+        assert!(bitmap.is_complete());
+        assert_eq!(bitmap.remaining(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_bitmap_of_the_wrong_size_is_rejected() {
     assert_eq!(
         ChunkBitmap::from_bytes(&[0; 7], 130),

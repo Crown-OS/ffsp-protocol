@@ -86,24 +86,19 @@ impl ChunkBitmap {
                 actual: bytes.len(),
             });
         }
-        let words: Box<[u64]> = bytes
-            .chunks_exact(size_of::<u64>())
-            .filter_map(|chunk| <[u8; 8]>::try_from(chunk).ok())
-            .map(u64::from_le_bytes)
-            .collect();
-
-        let mut bitmap = Self {
+        let (chunks, _) = bytes.as_chunks::<{ size_of::<u64>() }>();
+        let words: Box<[u64]> = chunks.iter().copied().map(u64::from_le_bytes).collect();
+        let (full_words, tail) = words.split_at((count / BITS_PER_WORD) as usize);
+        let mut completed = full_words.iter().map(|word| word.count_ones()).sum::<u32>();
+        if let Some(last) = tail.first() {
+            let mask = (1_u64 << (count % BITS_PER_WORD)) - 1;
+            completed += (last & mask).count_ones();
+        }
+        Ok(Self {
             words,
             count,
-            completed: 0,
-        };
-        bitmap.completed = (0..count)
-            .map(ChunkIndex::new)
-            .filter(|index| bitmap.contains(*index))
-            .count()
-            .try_into()
-            .unwrap_or(count);
-        Ok(bitmap)
+            completed,
+        })
     }
 
     const fn locate(&self, index: ChunkIndex) -> Option<(usize, u64)> {
