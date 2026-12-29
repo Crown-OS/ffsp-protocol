@@ -12,8 +12,8 @@ pub(crate) fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        let [high, low] = <[u8; 2]>::try_from(pair).ok()?;
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (slot, &[high, low]) in out.iter_mut().zip(pairs) {
         *slot = (value(high)? << 4) | value(low)?;
     }
     Some(out)
@@ -32,5 +32,26 @@ const fn value(digit: u8) -> Option<u8> {
         b'a'..=b'f' => Some(digit - b'a' + 10),
         b'A'..=b'F' => Some(digit - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, encode};
+
+    #[test]
+    fn byte_pairs_accept_mixed_case_and_preserve_leading_zeroes() {
+        assert_eq!(decode::<0>(""), Some([]));
+        assert_eq!(decode("00AbC9fF"), Some([0, 0xab, 0xc9, 0xff]));
+        for byte in u8::MIN..=u8::MAX {
+            assert_eq!(decode(&encode(&[byte])), Some([byte]));
+        }
+    }
+
+    #[test]
+    fn every_pair_requires_exactly_two_ascii_digits() {
+        for text in ["", "0", "ab", "123", "12345", "zz00", "12?3", "00é"] {
+            assert_eq!(decode::<2>(text), None, "{text}");
+        }
     }
 }
