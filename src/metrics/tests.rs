@@ -58,22 +58,51 @@ fn round_trip_percentiles_need_no_floating_point() {
     assert_eq!(summary.count(), 10);
 }
 
+fn sample(lane: u16, at_micros: u64) -> ThroughputSample {
+    ThroughputSample {
+        at_micros,
+        lane: LaneId::new(lane),
+        medium: Medium::WifiInfra,
+        cumulative_bytes: at_micros,
+        kbps: 1,
+    }
+}
+
 #[test]
 fn a_timeline_keeps_each_lane_apart_and_stays_bounded() {
-    let mut timeline = Timeline::new(4);
-    for at in 0..10u64 {
-        for lane in [1u16, 2] {
-            timeline.push(ThroughputSample {
-                at_micros: at,
-                lane: LaneId::new(lane),
-                medium: Medium::WifiInfra,
-                cumulative_bytes: at,
-                kbps: 1,
-            });
+    for capacity in [1_u16, 3, 4, 17, 1025] {
+        let mut timeline = Timeline::new(usize::from(capacity));
+        let end = capacity * 3 + 2;
+        for at in 0..end {
+            for lane in [1, 2] {
+                timeline.push(sample(lane, u64::from(at)));
+                assert_eq!(
+                    timeline.series(LaneId::new(lane)).len(),
+                    usize::from(capacity.min(at + 1))
+                );
+            }
+        }
+        assert_eq!(timeline.lanes().count(), 2);
+        assert_eq!(timeline.samples().count(), usize::from(capacity) * 2);
+        for lane in [1, 2] {
+            let expected: Vec<_> = (end - capacity..end)
+                .map(|at| sample(lane, u64::from(at)))
+                .collect();
+            assert_eq!(timeline.series(LaneId::new(lane)), expected);
         }
     }
-    assert_eq!(timeline.lanes().count(), 2);
-    assert_eq!(timeline.samples().count(), 8);
+}
+
+#[test]
+fn a_disabled_timeline_retains_neither_lanes_nor_samples() {
+    let mut timeline = Timeline::new(0);
+    for at in 0..10 {
+        timeline.push(sample(1, at));
+    }
+    assert!(timeline.is_empty());
+    assert_eq!(timeline.lanes().count(), 0);
+    assert_eq!(timeline.samples().count(), 0);
+    assert!(timeline.series(LaneId::new(1)).is_empty());
 }
 
 #[test]

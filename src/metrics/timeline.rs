@@ -26,6 +26,9 @@ impl Timeline {
 
     pub fn push(&mut self, sample: ThroughputSample) {
         let capacity = self.capacity_per_lane;
+        if capacity == 0 {
+            return;
+        }
         let series = match self.lanes.iter_mut().find(|(lane, _)| *lane == sample.lane) {
             Some((_, series)) => series,
             None => {
@@ -38,9 +41,12 @@ impl Timeline {
             }
         };
         if series.len() == capacity {
+            // Keep space for several pushes between moves of the contiguous window.
+            series.reserve_exact(capacity.div_ceil(16));
             series.pop_front();
         }
         series.push_back(sample);
+        series.make_contiguous();
     }
 
     pub fn lanes(&self) -> impl Iterator<Item = LaneId> + '_ {
